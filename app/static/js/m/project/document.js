@@ -98,6 +98,17 @@ $(document).ready(async function () {
             div.textContent = `${doc.from_day} ${label}${dayPartLabel(doc)}`;
             if (doc.document_type === "ouderattest") div.textContent += `, ${doc.nbr_days} dag(en)`;
             div.dataset.id = doc.id;
+            if (meta.staff) {
+                const edit = document.createElement("button");
+                edit.type = "button";
+                edit.className = "btn btn-sm btn-outline-primary w-auto ml-2";
+                edit.textContent = "Soort wijzigen";
+                edit.addEventListener("click", async event => {
+                    event.stopPropagation();
+                    await __change_document_type(doc);
+                });
+                div.appendChild(edit);
+            }
             document_list.appendChild(div);
         }
         ctx.ouderattest.attests = meta.documents.filter(doc => doc.document_type === "ouderattest");
@@ -110,6 +121,22 @@ $(document).ready(async function () {
         if (index === -1) meta.documents.unshift(resp.document);
         else meta.documents[index] = resp.document;
         __render_attests();
+    };
+
+    const __change_document_type = async doc => {
+        const result = await Swal.fire({
+            title: "Attestsoort wijzigen",
+            input: "select",
+            inputOptions: meta.document_type_labels,
+            inputValue: doc.document_type,
+            showCancelButton: true,
+            confirmButtonText: "Opslaan",
+            cancelButtonText: "Annuleren",
+        });
+        if (result.isConfirmed && result.value && result.value !== doc.document_type) {
+            const response = await fetch_update("document.document", {id: doc.id, document_type: result.value});
+            __handle_add_response(response);
+        }
     };
 
     const __handle_update_ouderattest_response = resp => {

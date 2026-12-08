@@ -1,5 +1,5 @@
-import {datatable_reload_table, datatables_init} from "../datatables/dt.js";
-import {fetch_delete, fetch_get} from "../common/common.js";
+import {datatable_reload_table, datatable_row_data_from_id, datatables_init} from "../datatables/dt.js";
+import {fetch_delete, fetch_get, fetch_update} from "../common/common.js";
 
 const meta = await fetch_get("document.meta");
 
@@ -20,7 +20,30 @@ const __document_export = async (ids) => {
     });
 }
 
+const __change_document_type = async ids => {
+    const doc = ids.length === 1 && ids[0] ? datatable_row_data_from_id(ids[0]) : null;
+    if (!doc) {
+        await Swal.fire({icon: "warning", text: "Selecteer één attest om de soort te wijzigen."});
+        return;
+    }
+
+    const result = await Swal.fire({
+        title: "Attestsoort wijzigen",
+        input: "select",
+        inputOptions: meta.document_type_labels,
+        inputValue: doc.document_type,
+        showCancelButton: true,
+        confirmButtonText: "Opslaan",
+        cancelButtonText: "Annuleren",
+    });
+    if (result.isConfirmed && result.value && result.value !== doc.document_type) {
+        const response = await fetch_update("document.document", {id: doc.DT_RowId, document_type: result.value});
+        if (response?.document) datatable_reload_table();
+    }
+};
+
 const context_menu_items = [
+    {type: "item", label: "Attestsoort wijzigen", iconscout: "edit", level: 3, cb: __change_document_type},
     {type: "item", label: 'Document(en) exporteren', iconscout: 'export', cb: __document_export},
     {type: "divider"},
     {type: "item", label: 'Document(en) verwijderen', iconscout: 'trash-alt', cb: __document_delete},

@@ -1,6 +1,7 @@
 import datetime, shutil
-from pypdf import PdfWriter
-from app import data as dl, application as al, app
+from html import escape
+from pypdf import PdfReader, PdfWriter
+from app import data as dl, application as al, app, db
 import sys, inspect, os, io
 from flask import send_from_directory, send_file
 from flask_login import current_user
@@ -53,12 +54,66 @@ def __make_unique_document_name(filename):
             return unique_filename
         counter += 1
 
-def __pdf_from_scan(request, document,  student):
-    # jpg image (scan or uploaded photo)
+def __document_filename(student, document_type, from_day):
+    label = app.config["DOCUMENT_TYPE_LABELS"].get(document_type, document_type)
+    filename = f"{student.naam}{student.voornaam}-{student.klasgroep}-{label}-{from_day}.pdf"
+    return filename.replace(" ", "").replace(":", "-").replace("/", "-").replace("\\", "-")
+
+
+def __image_data_uri(image_bytes, mimetype):
+    return f"data:{mimetype};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+
+
+# Get the image(s) from the PDF
+def __pdf_images(path):
+    images = []
+    with path.open("rb") as source:
+        for page in PdfReader(source).pages:
+            for image in page.images:
+                # Encode the decoded pixels losslessly for the new PDF.
+                with io.BytesIO() as png:
+                    mode = "RGBA" if "A" in image.image.getbands() or "transparency" in image.image.info else "RGB"
+                    image.image.convert(mode).save(png, format="PNG")
+                    images.append(__image_data_uri(png.getvalue(), "image/png"))
+    return images
+
+
+def __write_pdf(html, output_path):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        html_path = Path(tmpdir) / "index.html"
+        html_path.write_text(html, encoding="utf-8")
+        weasy_bin = shutil.which("weasyprint") if "linux" in sys.platform else r"C:\Program Files\weasyprint\weasyprint.exe"
+        subprocess.run([weasy_bin, str(html_path), str(output_path)], check=True)
+
+
+def __render_scan(document, student, images, output_path):
     from_day = document.from_day
-    nbr_days = document.nbr_days
-    till_day_date = from_day + datetime.timedelta(days=(nbr_days- 1))
-    till_day = till_day_date.strftime("%Y-%m-%d")
+    till_day = from_day + datetime.timedelta(days=document.nbr_days - 1)
+    title = app.config["DOCUMENT_TYPE_LABELS"].get(document.document_type, document.document_type)
+    student_details = escape(f"{student.naam} {student.voornaam} {student.klasgroep}")
+    photos = "\n".join(f'<img src="{data_uri}" alt="">' for data_uri in images)
+    html = f"""
+        <!doctype html>
+        <html>
+            <head>
+                <meta charset="utf-8">
+                <style>
+                    @page {{ size: A4; margin: 5mm; }}
+                    html, body {{ margin: 0; padding: 0; }}
+                    img {{ display: block; max-width: 75%; max-height: 255mm; }}
+                </style>
+            </head>
+            <body>
+                <b>{escape(title)}</b><br>
+                {student_details} {from_day} - {till_day} {day_part_description(document)}<br>
+                {photos}
+            </body>
+        </html>
+        """
+    __write_pdf(html, output_path)
+
+
+def __pdf_from_scan(request, document, student):
     files = request.files.getlist("attachment_file")
     file = files[0]  # file is a werkzeug.FileStorage object
     if app.config["LOG_LEVEL"] == "DEBUG":
@@ -74,38 +129,12 @@ def __pdf_from_scan(request, document,  student):
         return {"status": "error", "msg": "Bijlage mag alleen een beeldbestand zijn"}
     img_bytes = file.read()
     file.stream.seek(0)
-    b64 = base64.b64encode(img_bytes).decode("ascii")
-    data_uri = f"data:{file.mimetype};base64,{b64}"
-    html = f"""
-        <!doctype html>
-        <html>
-            <head>
-                <meta charset="utf-8">
-                <style>
-                      @page {{ size: A4; margin: 5mm; }}      /* set page size/margins as you like */
-                      html, body {{ margin: 0; padding: 0; }}
-                      img {{ width: 75%; height: 75%; }}
-                </style>
-            </head>
-            <body>
-                <b>{app.config["DOCUMENT_TYPE_LABELS"][document.document_type]}</b><br>
-                {student.naam} {student.voornaam} {student.klasgroep} {from_day} - {till_day} {day_part_description(document)}<br>
-                <img src="{data_uri}" alt="">
-            </body>
-        </html>
-        """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        html_path = Path(tmpdir) / "index.html"
-        html_path.write_text(html, encoding="utf-8")
-        if "linux" in sys.platform:
-            weasy_bin = shutil.which("weasyprint")
-            subprocess.run([weasy_bin, str(html_path), f"documents/{document.name}"], check=True)
-        else:
-            subprocess.run(["C:\\Program Files\\weasyprint\\weasyprint.exe", str(html_path), f"documents/{document.name}"], check=True)
+    data_uri = __image_data_uri(img_bytes, file.mimetype)
+    __render_scan(document, student, [data_uri], Path("documents") / document.name)
     log.info(f'{inspect.currentframe().f_code.co_name}: saved document "{document.name}", (type) {file.content_type}, (student) {student.username}')
     return {"status": "ok", "msg": "Attest opgeslagen", "document": document.to_dict()}
 
-def __pdf_from_form(document, student, replace = None):
+def __pdf_from_form(document, student, output_path):
     # filled in form -> generate pdf
     from_day = document.from_day
     nbr_days = document.nbr_days
@@ -125,29 +154,17 @@ def __pdf_from_form(document, student, replace = None):
             <body style="font-size: xx-large;">
                 <h1><b>Ouderattest bij ziekte</b></h1>
                 <b>Datum:</b> {str(document.timestamp)[:19]}<br>
-                <b>Naam:</b> {student.naam}<br>
-                <b>Voornaam:</b> {student.voornaam}<br>
-                <b>Klas:</b> {student.klasgroep}<br>
+                <b>Naam:</b> {escape(student.naam)}<br>
+                <b>Voornaam:</b> {escape(student.voornaam)}<br>
+                <b>Klas:</b> {escape(student.klasgroep or "")}<br>
                 <b>Was afwezig wegens ziekte op:</b> {from_day if nbr_days == 1 else ""} {day_part_description(document)}<br>
                 <b>Was afwezig wegens ziekte vanaf:</b> {from_day if nbr_days > 1 else ""}<br>
                 <b>Tot en met:</b> {till_day if nbr_days > 1 else ""}<br>
-                <b>Naam van de ouder:</b> {document.co_account}<br>
+                <b>Naam van de ouder:</b> {escape(document.co_account or "")}<br>
             </body>
         </html>
         """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        html_path = Path(tmpdir) / "index.html"
-        html_path.write_text(html, encoding="utf-8")
-        if replace is not None:
-            # remove old document first
-            os.remove(f"documents/{replace}")
-        if "linux" in sys.platform:
-            weasy_bin = shutil.which("weasyprint")
-            subprocess.run([weasy_bin, str(html_path), f"documents/{document.name}"], check=True)
-        else:
-            subprocess.run(["C:\\Program Files\\weasyprint\\weasyprint.exe", str(html_path), f"documents/{document.name}"], check=True)
-    log.info(f'{inspect.currentframe().f_code.co_name}: saved ouderattest (student) {student.username}')
-    return {"status": "ok", "msg": "Attest opgeslagen", "document": document.to_dict()}
+    __write_pdf(html, output_path)
 
 def add(request):
     try:
@@ -171,9 +188,9 @@ def add(request):
             else:
                 coaccount = dl.models.get(dl.coaccount.Coaccount, [('username', "c=", username), ('coaccount_nbr', "=", coaccount_nbr)])
                 coaccount_name = coaccount.coaccount_name
-            document_type_label = app.config["DOCUMENT_TYPE_LABELS"][document_type]
-            filename = f"{student.naam}{student.voornaam}-{student.klasgroep}-{document_type_label}-{from_day}.pdf".replace(" ", "").replace(":", "-")
-            filename = __make_unique_document_name(filename)
+            if document_type not in app.config["DOCUMENT_TYPE_LABELS"]:
+                return {"status": "error", "msg": "Ongeldige attestsoort"}
+            filename = __make_unique_document_name(__document_filename(student, document_type, from_day))
             document = dl.document.add({
                 "document_type": document_type,
                 "co_account": coaccount_name,
@@ -192,8 +209,8 @@ def add(request):
             if document:
                 if document_scan:
                     return __pdf_from_scan(request, document, student)
-                else:
-                    return __pdf_from_form(document, student)
+                __pdf_from_form(document, student, Path("documents") / document.name)
+                return {"status": "ok", "msg": "Attest opgeslagen", "document": document.to_dict()}
             log.error(f'{inspect.currentframe().f_code.co_name}: Could not save document')
             return {"status": "error", "msg": "Fout, document niet opgeslagen"}
     except Exception as e:
@@ -201,36 +218,82 @@ def add(request):
         return {"status": "error", "msg": str(e)}
 
 def update(params):
+    new_path = None
     try:
-        document = dl.models.get(dl.document.Document, ("id", "=", params["id"]))
-        if (document):
-            student = dl.models.get(dl.student.Student, ("username", "=", document.username))
-            if not student:
-                log.error(f'{inspect.currentframe().f_code.co_name}: student not found {document.username}')
-                return {"status": "error", "msg": f"Student {document.username} niet gevonden"}
-            # If the number of days or the start date is changed, the document needs to be generated again
-            current_name = document.name
-            params = dict(params)
-            if 'nbr_days' in params or 'day_part' in params:
-                params['day_part'] = normalize_day_part(int(params.get('nbr_days', document.nbr_days)), params.get('day_part', document.day_part))
-            document.timestamp = datetime.datetime.now()
-            update_saved_document = False
-            del params["id"]
-            document = dl.models.update(dl.document.Document, document, params)
-            if "nbr_days" in params or "day_part" in params:
-                update_saved_document = True
-            if "from_day" in params:
-                # because the start date is changed, the document name is changed as well
-                document.name = document.name[:-14] + str(document.from_day) + ".pdf"
-                update_saved_document = True
-            dl.models.commit()
-            # replace the existing document
-            if update_saved_document:
-                return __pdf_from_form(document, student, replace=current_name)
-        return {"status": "ok", "msg": "Attest behandeld"}
+        params = dict(params)
+        document_id = params.pop("id")
+        pdf_fields = {"document_type", "from_day", "nbr_days", "day_part"}
+        if params.keys() - (pdf_fields | {"processed", "info"}):
+            return {"status": "error", "msg": "Ongeldige attestvelden"}
+        staff = (getattr(current_user, "level", 0) or 0) >= 3
+        if not staff and params.keys() & {"document_type", "processed", "info"}:
+            return {"status": "warning", "msg": "Sorry, geen toegang!"}
+        if "document_type" in params and params["document_type"] not in app.config["DOCUMENT_TYPE_LABELS"]:
+            return {"status": "error", "msg": "Ongeldige attestsoort"}
+
+        document = dl.document.Document.query.filter_by(id=document_id, active=True).with_for_update().first()
+        if document is None:
+            return {"status": "error", "msg": "Attest niet gevonden"}
+        if not staff and document.username != current_user.username:
+            return {"status": "warning", "msg": "Sorry, geen toegang!"}
+        if "from_day" in params:
+            params["from_day"] = datetime.date.fromisoformat(params["from_day"])
+        if "nbr_days" in params:
+            params["nbr_days"] = int(params["nbr_days"])
+        if params.keys() & {"nbr_days", "day_part"}:
+            params["day_part"] = normalize_day_part(params.get("nbr_days", document.nbr_days), params.get("day_part", document.day_part))
+
+        regenerate = bool(pdf_fields & params.keys())
+        if regenerate:
+            old_path = Path("documents") / document.name
+            images = __pdf_images(old_path)
+            if not images and params.get("document_type", document.document_type) != document.document_type:
+                return {"status": "warning", "msg": "Alleen bij een gescand attest kan de attestsoort worden gewijzigd."}
+
+        document = dl.models.update(dl.document.Document, document, params, commit=False, timestamp=True)
+        if document is None:
+            return {"status": "error", "msg": "Attest niet opgeslagen"}
+        if not regenerate:
+            db.session.commit()
+            return {"status": "ok", "msg": "Attest behandeld"}
+
+        student = dl.models.get(dl.student.Student, ("username", "=", document.username))
+        if not student:
+            raise ValueError(f"Student {document.username} niet gevonden")
+        filename = __document_filename(student, document.document_type, document.from_day)
+        # Publish a complete PDF under a free name before moving the database record.
+        with tempfile.TemporaryDirectory(dir=old_path.parent) as tmpdir:
+            rendered_path = Path(tmpdir) / "attest.pdf"
+            if images:
+                __render_scan(document, student, images, rendered_path)
+            else:
+                __pdf_from_form(document, student, rendered_path)
+            while True:
+                candidate = old_path.parent / __make_unique_document_name(filename)
+                try:
+                    candidate.touch(exist_ok=False)
+                except FileExistsError:
+                    continue
+                new_path = candidate
+                break
+            rendered_path.replace(new_path)
+        document.name = new_path.name
+        result = document.to_dict()
+        db.session.commit()
     except Exception as e:
+        db.session.rollback()
+        if new_path is not None:
+            try:
+                new_path.unlink(missing_ok=True)
+            except OSError:
+                log.exception("Could not remove unpublished PDF %s", new_path)
         log.error(f'{inspect.currentframe().f_code.co_name}: {e}')
         return {"status": "error", "msg": str(e)}
+    try:
+        old_path.unlink(missing_ok=True)
+    except OSError:
+        log.exception("Could not remove replaced PDF %s", old_path)
+    return {"status": "ok", "msg": "Attest opgeslagen", "document": result}
 
 def get(request):
     documents = []
