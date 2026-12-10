@@ -43,3 +43,4 @@
 0.24: documents overview, update contextmenu
 0.25: ouderattest, bugfix the rules when adding a new attest
 0.26: document-type, make it possible to update
+0.27: contextmenu, add divider

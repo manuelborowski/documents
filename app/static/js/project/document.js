@@ -44,6 +44,7 @@ const __change_document_type = async ids => {
 
 const context_menu_items = [
     {type: "item", label: "Attestsoort wijzigen", iconscout: "edit", level: 3, cb: __change_document_type},
+    {type: "divider"},
     {type: "item", label: 'Document(en) exporteren', iconscout: 'export', cb: __document_export},
     {type: "divider"},
     {type: "item", label: 'Document(en) verwijderen', iconscout: 'trash-alt', cb: __document_delete},
